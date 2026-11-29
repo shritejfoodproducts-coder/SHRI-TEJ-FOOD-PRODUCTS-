@@ -43,8 +43,30 @@ import {
   INITIAL_SETTINGS,
   INITIAL_STAFF,
 } from '../data/initialData';
-import { loadStateFromStorage, saveStateToStorage } from '../utils/backup';
+import {
+  clearPendingCloudMutations,
+  enqueuePendingCloudMutation,
+  getLocalDataMeta,
+  loadPendingCloudMutations,
+  loadStateFromIndexedDb,
+  loadStateFromStorage,
+  markLocalFactoryReset,
+  markLocalUserMutation,
+  replacePendingCloudMutations,
+  saveStateToIndexedDb,
+  saveStateToStorage,
+} from '../utils/backup';
 import { applyErpMutation } from '../../shared/erpSyncReducer';
+import {
+  buildDefaultErpState,
+  ensureBagStockForProducts,
+  isUntouchedDefaultState,
+  mergeErpStatesAdditive,
+  migrateErpState,
+  migrateProducts,
+  migrateRawStock,
+  migrateSettings,
+} from '../../shared/erpSyncMerge';
 import type {
   ConnectedDevice,
   ErpMutationAction,
@@ -270,19 +292,7 @@ function mapFirebaseAuthError(error: unknown): { message: string; unauthorizedHo
 }
 
 function buildDefaultState(): SyncableErpState {
-  return {
-    version: '2.5.0',
-    timestamp: new Date().toISOString(),
-    settings: INITIAL_SETTINGS,
-    products: INITIAL_PRODUCTS,
-    rawStock: INITIAL_RAW_STOCK,
-    bagStock: INITIAL_BAG_STOCK,
-    customers: INITIAL_CUSTOMERS,
-    orders: INITIAL_ORDERS,
-    production: INITIAL_PRODUCTION,
-    expenses: INITIAL_EXPENSES,
-    staff: INITIAL_STAFF,
-  };
+  return buildDefaultErpState();
 }
 
 async function commitOperationsInChunks(
@@ -321,24 +331,16 @@ export function useFirestoreErpSync({
   const [connectionError, setConnectionError] = useState<string | null>(null);
   const [accessDenied, setAccessDenied] = useState<boolean>(false);
 
-  const [initialLocal] = useState<SyncableErpState>(() => {
+  const [initialLocalMeta] = useState(() => {
     const saved = loadStateFromStorage();
-    const defaults = buildDefaultState();
-    if (!saved) return defaults;
-    return {
-      version: saved.version || defaults.version,
-      timestamp: saved.timestamp || defaults.timestamp,
-      settings: saved.settings || defaults.settings,
-      products: Array.isArray(saved.products) && saved.products.length > 0 ? saved.products : defaults.products,
-      rawStock: saved.rawStock || defaults.rawStock,
-      bagStock: Array.isArray(saved.bagStock) && saved.bagStock.length > 0 ? saved.bagStock : defaults.bagStock,
-      customers: Array.isArray(saved.customers) ? saved.customers : defaults.customers,
-      orders: Array.isArray(saved.orders) ? saved.orders : defaults.orders,
-      production: Array.isArray(saved.production) ? saved.production : defaults.production,
-      expenses: Array.isArray(saved.expenses) ? saved.expenses : defaults.expenses,
-      staff: Array.isArray(saved.staff) && saved.staff.length > 0 ? saved.staff : defaults.staff,
-    };
+    const meta = getLocalDataMeta();
+    const migrated = migrateErpState(saved);
+    const hasUserData = Boolean(
+      meta.hasUserData || (saved && !isUntouchedDefaultState(migrated))
+    );
+    return { state: migrated, hasUserData };
   });
+  const initialLocal = initialLocalMeta.state;
 
   const [settings, setSettings] = useState<CompanySettings>(initialLocal.settings);
   const [products, setProducts] = useState<ProductMaster[]>(initialLocal.products);
@@ -360,6 +362,11 @@ export function useFirestoreErpSync({
   const seenInitialActivityRef = useRef<boolean>(false);
   const seenActivityIdsRef = useRef<Set<string>>(new Set());
   const connectionTestedRef = useRef<boolean>(false);
+  const hasUserDataRef = useRef<boolean>(initialLocalMeta.hasUserData);
+  const idbRecoveryCheckedRef = useRef<boolean>(false);
+  const lastMutationTimestampRef = useRef<string>(
+    getLocalDataMeta().lastUserMutationAt || initialLocal.timestamp || new Date().toISOString()
+  );
 
   const configRef = useRef(config);
   configRef.current = config;
@@ -378,8 +385,8 @@ export function useFirestoreErpSync({
 
   const liveStateRef = useRef<SyncableErpState>(buildDefaultState());
   liveStateRef.current = {
-    version: '2.5.0',
-    timestamp: new Date().toISOString(),
+    version: '2.6.0',
+    timestamp: lastMutationTimestampRef.current,
     settings,
     products,
     rawStock,
@@ -722,23 +729,12 @@ export function useFirestoreErpSync({
             return;
           }
 
-          // Migrate legacy localStorage data if present on first cloud seed, else defaults
-          const legacySaved = loadStateFromStorage();
-          const seedSource: SyncableErpState = legacySaved
-            ? {
-                version: '2.5.0',
-                timestamp: new Date().toISOString(),
-                settings: legacySaved.settings || INITIAL_SETTINGS,
-                products: legacySaved.products || INITIAL_PRODUCTS,
-                rawStock: legacySaved.rawStock || INITIAL_RAW_STOCK,
-                bagStock: legacySaved.bagStock || INITIAL_BAG_STOCK,
-                customers: legacySaved.customers || INITIAL_CUSTOMERS,
-                orders: legacySaved.orders || INITIAL_ORDERS,
-                production: legacySaved.production || INITIAL_PRODUCTION,
-                expenses: legacySaved.expenses || INITIAL_EXPENSES,
-                staff: legacySaved.staff || INITIAL_STAFF,
-              }
-            : buildDefaultState();
+          // Migrate legacy localStorage or IndexedDB backup data on first cloud seed
+          const legacyLocal = loadStateFromStorage();
+          const legacyIdb = !legacyLocal ? await loadStateFromIndexedDb() : null;
+          const seedSource: SyncableErpState = migrateErpState(
+            legacyLocal || legacyIdb?.state || liveStateRef.current
+          );
 
           await writeFullWorkspaceToFirestore(
             roomId,
@@ -746,6 +742,59 @@ export function useFirestoreErpSync({
             firebaseUser.uid,
             emailLower
           );
+          clearPendingCloudMutations();
+        } else {
+          // Replay any mutations performed offline or in Mobile+Password mode so they merge onto cloud state
+          const pendingQueue = loadPendingCloudMutations();
+          if (pendingQueue.length > 0) {
+            try {
+              const [custSnap, ordSnap, prodSnap, expSnap, staffSnap] = await Promise.all([
+                getDocs(collection(db, 'factories', roomId, 'customers')),
+                getDocs(collection(db, 'factories', roomId, 'orders')),
+                getDocs(collection(db, 'factories', roomId, 'production')),
+                getDocs(collection(db, 'factories', roomId, 'expenses')),
+                getDocs(collection(db, 'factories', roomId, 'staff')),
+              ]);
+              const fData = factorySnap.data() as Partial<SyncableErpState>;
+              let cloudState = migrateErpState({
+                version: fData.version || '2.6.0',
+                timestamp: fData.timestamp || new Date().toISOString(),
+                settings: fData.settings,
+                products: fData.products,
+                rawStock: fData.rawStock,
+                bagStock: fData.bagStock,
+                customers: custSnap.docs.map((d) => d.data() as Customer),
+                orders: ordSnap.docs.map((d) => d.data() as Order),
+                production: prodSnap.docs.map((d) => d.data() as ProductionBatch),
+                expenses: expSnap.docs.map((d) => d.data() as ExpenseRecord),
+                staff: staffSnap.docs.map((d) => d.data() as UserProfile),
+              });
+              let anyApplied = false;
+              const remaining: typeof pendingQueue = [];
+              for (const entry of pendingQueue) {
+                const res = applyErpMutation(
+                  cloudState,
+                  entry.action,
+                  processedPaymentIdsRef.current
+                );
+                if (res.applied) {
+                  cloudState = res.nextState;
+                  anyApplied = true;
+                }
+              }
+              if (anyApplied) {
+                await writeFullWorkspaceToFirestore(
+                  roomId,
+                  cloudState,
+                  firebaseUser.uid,
+                  (firebaseUser.email || '').trim().toLowerCase()
+                );
+              }
+              replacePendingCloudMutations(remaining);
+            } catch (replayErr) {
+              console.warn('Pending cloud mutation replay deferred:', replayErr);
+            }
+          }
         }
       } catch (err) {
         if (cancelled) return;
@@ -787,10 +836,19 @@ export function useFirestoreErpSync({
           (snap) => {
             if (!snap.exists()) return;
             const data = snap.data() as Partial<SyncableErpState>;
-            if (data.settings) setSettings(data.settings);
-            if (data.products) setProducts(data.products);
-            if (data.rawStock) setRawStock(data.rawStock);
-            if (data.bagStock) setBagStock(data.bagStock);
+            const nextProducts = data.products
+              ? migrateProducts(data.products)
+              : liveStateRef.current.products;
+            if (data.settings) setSettings(migrateSettings(data.settings));
+            if (data.products) setProducts(nextProducts);
+            if (data.rawStock) setRawStock(migrateRawStock(data.rawStock));
+            if (data.bagStock) {
+              setBagStock(ensureBagStockForProducts(nextProducts, data.bagStock));
+            }
+            if (!isUntouchedDefaultState(data)) {
+              hasUserDataRef.current = true;
+              markLocalUserMutation();
+            }
             setStatus('connected');
             setConnectionError(null);
             setFirestoreReady(true);
@@ -805,6 +863,9 @@ export function useFirestoreErpSync({
         onSnapshot(
           collection(db, 'factories', roomId, 'customers'),
           (snap) => {
+            if (snap.metadata.fromCache && snap.empty && liveStateRef.current.customers.length > 0) {
+              return;
+            }
             const list = snap.docs.map((d) => d.data() as Customer);
             list.sort((a, b) => (a.name || '').localeCompare(b.name || ''));
             setCustomers(list);
@@ -819,6 +880,9 @@ export function useFirestoreErpSync({
         onSnapshot(
           collection(db, 'factories', roomId, 'orders'),
           (snap) => {
+            if (snap.metadata.fromCache && snap.empty && liveStateRef.current.orders.length > 0) {
+              return;
+            }
             const list = snap.docs.map((d) => d.data() as Order);
             list.sort((a, b) => {
               const cmp = (b.date || '').localeCompare(a.date || '');
@@ -836,6 +900,9 @@ export function useFirestoreErpSync({
         onSnapshot(
           collection(db, 'factories', roomId, 'production'),
           (snap) => {
+            if (snap.metadata.fromCache && snap.empty && liveStateRef.current.production.length > 0) {
+              return;
+            }
             const list = snap.docs.map((d) => d.data() as ProductionBatch);
             list.sort((a, b) => {
               const cmp = (b.date || '').localeCompare(a.date || '');
@@ -853,6 +920,9 @@ export function useFirestoreErpSync({
         onSnapshot(
           collection(db, 'factories', roomId, 'expenses'),
           (snap) => {
+            if (snap.metadata.fromCache && snap.empty && liveStateRef.current.expenses.length > 0) {
+              return;
+            }
             const list = snap.docs.map((d) => d.data() as ExpenseRecord);
             list.sort((a, b) => {
               const cmp = (b.date || '').localeCompare(a.date || '');
@@ -870,6 +940,7 @@ export function useFirestoreErpSync({
         onSnapshot(
           collection(db, 'factories', roomId, 'staff'),
           (snap) => {
+            if (snap.empty) return;
             const list = snap.docs.map((d) => d.data() as UserProfile);
             list.sort((a, b) => (a.id || '').localeCompare(b.id || ''));
             setStaff(list);
@@ -991,11 +1062,55 @@ export function useFirestoreErpSync({
     };
   }, [authReady, firebaseUser, config.roomId, connectTrigger, writeFullWorkspaceToFirestore]);
 
-  // Keep a local mirror of live ERP state so Direct Mobile+Password login works offline & across refreshes
+  const applyLocalFullState = useCallback((next: SyncableErpState) => {
+    const migrated = migrateErpState(next);
+    setSettings(migrated.settings);
+    setProducts(migrated.products);
+    setRawStock(migrated.rawStock);
+    setBagStock(migrated.bagStock);
+    setCustomers(migrated.customers);
+    setOrders(migrated.orders);
+    setProduction(migrated.production);
+    setExpenses(migrated.expenses);
+    if (migrated.staff.length > 0) setStaff(migrated.staff);
+  }, []);
+
+  // Recover old data from IndexedDB mirror if localStorage was wiped during an app update
   useEffect(() => {
-    saveStateToStorage({
-      version: '2.5.0',
-      timestamp: new Date().toISOString(),
+    let cancelled = false;
+    const recoverFromIdb = async () => {
+      if (!hasUserDataRef.current) {
+        const idbSnapshot = await loadStateFromIndexedDb();
+        if (
+          !cancelled &&
+          idbSnapshot &&
+          (idbSnapshot.meta?.hasUserData || !isUntouchedDefaultState(idbSnapshot.state))
+        ) {
+          const restored = migrateErpState(idbSnapshot.state);
+          hasUserDataRef.current = true;
+          applyLocalFullState(restored);
+          saveStateToStorage(restored);
+          markLocalUserMutation();
+        }
+      }
+      if (!cancelled) {
+        idbRecoveryCheckedRef.current = true;
+      }
+    };
+    void recoverFromIdb();
+    return () => {
+      cancelled = true;
+    };
+  }, [applyLocalFullState]);
+
+  // Keep localStorage + IndexedDB mirrors of live ERP state so old data survives updates & refreshes
+  useEffect(() => {
+    if (!idbRecoveryCheckedRef.current && !hasUserDataRef.current) {
+      return;
+    }
+    const snapshot: SyncableErpState = {
+      version: '2.6.0',
+      timestamp: lastMutationTimestampRef.current,
       settings,
       products,
       rawStock,
@@ -1005,22 +1120,13 @@ export function useFirestoreErpSync({
       production,
       expenses,
       staff,
-    });
+    };
+    saveStateToStorage(snapshot);
+    void saveStateToIndexedDb(snapshot);
   }, [settings, products, rawStock, bagStock, customers, orders, production, expenses, staff]);
 
   // 2B. Server HTTP Sync Fallback when logged in directly via Mobile+Password (no Google Auth)
   const serverSeqRef = useRef<number>(-1);
-  const applyLocalFullState = useCallback((next: SyncableErpState) => {
-    if (next.settings) setSettings(next.settings);
-    if (Array.isArray(next.products)) setProducts(next.products);
-    if (next.rawStock) setRawStock(next.rawStock);
-    if (Array.isArray(next.bagStock)) setBagStock(next.bagStock);
-    if (Array.isArray(next.customers)) setCustomers(next.customers);
-    if (Array.isArray(next.orders)) setOrders(next.orders);
-    if (Array.isArray(next.production)) setProduction(next.production);
-    if (Array.isArray(next.expenses)) setExpenses(next.expenses);
-    if (Array.isArray(next.staff) && next.staff.length > 0) setStaff(next.staff);
-  }, []);
 
   const resolveSyncApiBase = useCallback(() => {
     if (typeof window === 'undefined') return '';
@@ -1042,7 +1148,61 @@ export function useFirestoreErpSync({
     const roomId = sanitizeRoomId(config.roomId);
     const base = resolveSyncApiBase();
 
+    const pushLocalSnapshotToServer = async (snapshot: SyncableErpState) => {
+      try {
+        const pushRes = await fetch(`${base}/api/sync/mutation`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            envelope: {
+              mutationId: generateId('sync-preserve'),
+              roomId,
+              actorDeviceId: configRef.current.deviceId,
+              actorName: configRef.current.deviceName,
+              actorRole: userRoleRef.current,
+              timestamp: new Date().toISOString(),
+              action: {
+                type: 'master:push_full_state',
+                fullState: snapshot,
+              },
+            },
+          }),
+        });
+        if (pushRes.ok) {
+          const pushJson = (await pushRes.json()) as { seq?: number };
+          if (typeof pushJson.seq === 'number') {
+            serverSeqRef.current = pushJson.seq;
+          }
+        }
+      } catch {
+        // local persistence remains intact
+      }
+    };
+
     const joinAndPoll = async () => {
+      // Wait briefly if IndexedDB recovery check is still in flight so we never send stale defaults
+      if (!idbRecoveryCheckedRef.current) {
+        const idbSnap = await loadStateFromIndexedDb();
+        if (
+          !cancelled &&
+          !hasUserDataRef.current &&
+          idbSnap &&
+          (idbSnap.meta?.hasUserData || !isUntouchedDefaultState(idbSnap.state))
+        ) {
+          const restored = migrateErpState(idbSnap.state);
+          hasUserDataRef.current = true;
+          liveStateRef.current = restored;
+          applyLocalFullState(restored);
+          saveStateToStorage(restored);
+          markLocalUserMutation();
+        }
+        idbRecoveryCheckedRef.current = true;
+      }
+
+      const localSnapshot = liveStateRef.current;
+      const localHasRealData =
+        hasUserDataRef.current || !isUntouchedDefaultState(localSnapshot);
+
       try {
         const joinRes = await fetch(`${base}/api/sync/join`, {
           method: 'POST',
@@ -1053,8 +1213,8 @@ export function useFirestoreErpSync({
             deviceName: configRef.current.deviceName,
             deviceRole: configRef.current.deviceRole,
             userRole: userRoleRef.current,
-            initialMasterState:
-              configRef.current.deviceRole === 'master' ? liveStateRef.current : undefined,
+            // Only share local state as initialMasterState if it actually contains real user data
+            initialMasterState: localHasRealData ? localSnapshot : undefined,
           }),
         });
         if (!joinRes.ok || cancelled) {
@@ -1071,9 +1231,32 @@ export function useFirestoreErpSync({
         };
         if (cancelled || !json?.ok) return;
         serverSeqRef.current = typeof json.seq === 'number' ? json.seq : 0;
-        if (json.hasMasterSeed && json.state) {
-          applyLocalFullState(json.state);
+
+        const serverHasRealData = Boolean(
+          json.hasMasterSeed && json.state && !isUntouchedDefaultState(json.state)
+        );
+
+        if (!serverHasRealData && localHasRealData) {
+          // Server reset/restarted after app update — preserve old local data & push it back to server!
+          await pushLocalSnapshotToServer(localSnapshot);
+        } else if (serverHasRealData && json.state) {
+          const pendingLocal = loadPendingCloudMutations();
+          const localMetaMs = Date.parse(getLocalDataMeta().lastUserMutationAt || '') || 0;
+          const serverStateMs = Date.parse(json.state.timestamp || '') || 0;
+          if (localHasRealData && (pendingLocal.length > 0 || localMetaMs > serverStateMs)) {
+            // Merge offline/newer local additions with server data so neither side's records are lost
+            const merged = mergeErpStatesAdditive(json.state, localSnapshot);
+            lastMutationTimestampRef.current = merged.timestamp;
+            applyLocalFullState(merged);
+            await pushLocalSnapshotToServer(merged);
+          } else {
+            hasUserDataRef.current = true;
+            lastMutationTimestampRef.current = json.state.timestamp || new Date().toISOString();
+            applyLocalFullState(json.state);
+            markLocalUserMutation();
+          }
         }
+
         if (Array.isArray(json.devices)) setConnectedDevices(json.devices);
         if (Array.isArray(json.recentEvents)) setRecentEvents(json.recentEvents);
         setStatus('connected');
@@ -1113,9 +1296,21 @@ export function useFirestoreErpSync({
         if (Array.isArray(json.devices)) setConnectedDevices(json.devices);
         if (Array.isArray(json.recentEvents)) setRecentEvents(json.recentEvents);
         if (json.changed && json.hasMasterSeed && json.state) {
-          serverSeqRef.current = typeof json.seq === 'number' ? json.seq : serverSeqRef.current;
-          applyLocalFullState(json.state);
-          setLastSyncedAt(new Date().toISOString());
+          const serverIsDefault = isUntouchedDefaultState(json.state);
+          const localHasRealData =
+            hasUserDataRef.current || !isUntouchedDefaultState(liveStateRef.current);
+          if (serverIsDefault && localHasRealData) {
+            // Never overwrite real local data with default data from server
+            await pushLocalSnapshotToServer(liveStateRef.current);
+          } else {
+            serverSeqRef.current = typeof json.seq === 'number' ? json.seq : serverSeqRef.current;
+            if (!serverIsDefault) {
+              hasUserDataRef.current = true;
+              markLocalUserMutation();
+            }
+            applyLocalFullState(json.state);
+            setLastSyncedAt(new Date().toISOString());
+          }
         }
         setStatus('connected');
       } catch {
@@ -1228,6 +1423,7 @@ export function useFirestoreErpSync({
       liveStateRef.current = res.nextState;
 
       const nowIso = new Date().toISOString();
+      lastMutationTimestampRef.current = nowIso;
       const evtId = generateId('act');
       const activityEvent: LiveActivityEvent = {
         id: evtId,
@@ -1241,11 +1437,24 @@ export function useFirestoreErpSync({
         detail: res.activityMeta?.detail || '',
       };
 
+      if (action.type === 'master:reset_factory') {
+        hasUserDataRef.current = false;
+        markLocalFactoryReset();
+        clearPendingCloudMutations();
+      } else {
+        hasUserDataRef.current = true;
+        markLocalUserMutation();
+      }
+
       // If logged in via Mobile + Password without an authorized Firestore workspace session,
-      // persist immediately via Local Storage + Express server sync instead of triggering permission errors.
+      // persist immediately via Local Storage + IndexedDB + Express server sync and queue for cloud sync.
       if (!user || !firestoreReadyRef.current || accessDeniedRef.current) {
         applyLocalFullState(res.nextState);
         saveStateToStorage(res.nextState);
+        void saveStateToIndexedDb(res.nextState);
+        if (action.type !== 'master:reset_factory' && action.type !== 'master:push_full_state') {
+          enqueuePendingCloudMutation(evtId, nowIso, action);
+        }
         setRecentEvents((prev) => [activityEvent, ...prev].slice(0, 40));
         setLastSyncedAt(nowIso);
 
@@ -1384,6 +1593,17 @@ export function useFirestoreErpSync({
                 doc(db, 'factories', roomId, 'customers', updatedCustomer.id),
                 stripUndefinedDeep({ ...updatedCustomer, updatedAt: nowIso })
               );
+            }
+            if (payment.orderId) {
+              const updatedOrder = res.nextState.orders.find(
+                (o) => o.id === payment.orderId
+              );
+              if (updatedOrder) {
+                batch.set(
+                  doc(db, 'factories', roomId, 'orders', updatedOrder.id),
+                  stripUndefinedDeep({ ...updatedOrder, updatedAt: nowIso })
+                );
+              }
             }
             break;
           }

@@ -1,27 +1,31 @@
 import React, { useState } from 'react';
 import { Order, OrderStatus } from '../types/erp';
+import { CustomerPhoneAction } from '../components/CustomerPhoneAction';
 import { 
   Truck, 
-  Phone, 
   MapPin, 
   CheckCircle2, 
   Clock, 
   IndianRupee, 
-  FileText,
-  AlertCircle,
-  Navigation
+  FileText
 } from 'lucide-react';
 
 interface DeliveryViewProps {
   orders: Order[];
+  companyName?: string;
+  canReceivePayment?: boolean;
   onUpdateOrderStatus: (orderId: string, status: OrderStatus) => void;
   onSelectOrder: (order: Order) => void;
+  onOpenReceivePayment?: (customerId: string, orderId?: string) => void;
 }
 
 export const DeliveryView: React.FC<DeliveryViewProps> = ({
   orders,
+  companyName,
+  canReceivePayment = true,
   onUpdateOrderStatus,
   onSelectOrder,
+  onOpenReceivePayment,
 }) => {
   const [activeFilter, setActiveFilter] = useState<'all' | 'ready' | 'dispatched' | 'delivered'>('all');
 
@@ -112,34 +116,38 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({
       </div>
 
       {/* Filter Tabs */}
-      <div className="flex items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <button
+          type="button"
           onClick={() => setActiveFilter('all')}
-          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
             activeFilter === 'all' ? 'bg-slate-900 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
           }`}
         >
           सभी सक्रिय डिलीवरी
         </button>
         <button
+          type="button"
           onClick={() => setActiveFilter('dispatched')}
-          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
             activeFilter === 'dispatched' ? 'bg-purple-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
           }`}
         >
           केवल रास्ते में (In Transit)
         </button>
         <button
+          type="button"
           onClick={() => setActiveFilter('ready')}
-          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
             activeFilter === 'ready' ? 'bg-blue-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
           }`}
         >
           डिस्पैच तैयार
         </button>
         <button
+          type="button"
           onClick={() => setActiveFilter('delivered')}
-          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition ${
+          className={`px-3.5 py-1.5 rounded-xl text-xs font-bold transition cursor-pointer ${
             activeFilter === 'delivered' ? 'bg-emerald-600 text-white' : 'bg-slate-100 text-slate-600 hover:bg-slate-200'
           }`}
         >
@@ -160,7 +168,7 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({
                   ? 'border-purple-300 ring-2 ring-purple-100' 
                   : order.status === 'ready_dispatch'
                   ? 'border-blue-200'
-                  : 'border-slate-200 opacity-90'
+                  : 'border-slate-200 opacity-95'
               }`}
             >
               <div className="flex justify-between items-start">
@@ -186,11 +194,12 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({
                 </div>
 
                 <button
+                  type="button"
                   onClick={() => onSelectOrder(order)}
-                  className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold transition flex items-center gap-1"
+                  className="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 text-slate-700 rounded-lg text-xs font-bold transition flex items-center gap-1 cursor-pointer"
                 >
                   <FileText className="w-3.5 h-3.5" />
-                  <span>बिल</span>
+                  <span>बिल / PDF</span>
                 </button>
               </div>
 
@@ -227,20 +236,39 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({
               </div>
 
               {/* Action Buttons */}
-              <div className="pt-2 border-t border-slate-200 flex items-center justify-between gap-2">
-                <a
-                  href={`tel:${order.customerPhone}`}
-                  className="flex items-center gap-1.5 px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-800 rounded-xl text-xs font-bold transition"
-                >
-                  <Phone className="w-3.5 h-3.5 text-emerald-600" />
-                  <span>कॉल करें</span>
-                </a>
+              <div className="pt-2 border-t border-slate-200 flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2 flex-wrap">
+                  <CustomerPhoneAction
+                    phone={order.customerPhone}
+                    customerName={order.customerName}
+                    firmName={order.customerFirm}
+                    dueAmount={order.dueAmount}
+                    companyName={companyName}
+                    variant="badge"
+                  />
+
+                  {canReceivePayment && onOpenReceivePayment && (
+                    <button
+                      type="button"
+                      onClick={() => onOpenReceivePayment(order.customerId, order.id)}
+                      className={`flex items-center gap-1 px-2.5 py-1 rounded-xl text-xs font-bold transition cursor-pointer ${
+                        order.dueAmount > 0
+                          ? 'bg-emerald-600 hover:bg-emerald-700 text-white shadow-xs'
+                          : 'bg-emerald-50 hover:bg-emerald-100 text-emerald-800 border border-emerald-200'
+                      }`}
+                    >
+                      <IndianRupee className="w-3.5 h-3.5" />
+                      <span>पेमेंट जोड़ें</span>
+                    </button>
+                  )}
+                </div>
 
                 <div className="flex items-center gap-2">
                   {order.status === 'ready_dispatch' && (
                     <button
+                      type="button"
                       onClick={() => onUpdateOrderStatus(order.id, 'dispatched')}
-                      className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-1"
+                      className="px-3 py-1.5 bg-purple-600 hover:bg-purple-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-1 cursor-pointer"
                     >
                       <Truck className="w-3.5 h-3.5" />
                       <span>गाड़ी में लोड कर रवाना करें</span>
@@ -249,8 +277,9 @@ export const DeliveryView: React.FC<DeliveryViewProps> = ({
 
                   {order.status === 'dispatched' && (
                     <button
+                      type="button"
                       onClick={() => onUpdateOrderStatus(order.id, 'delivered')}
-                      className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-1 shadow-sm"
+                      className="px-3.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold transition flex items-center gap-1 shadow-sm cursor-pointer"
                     >
                       <CheckCircle2 className="w-3.5 h-3.5" />
                       <span>दुकान पर डिलीवर मार्क करें</span>

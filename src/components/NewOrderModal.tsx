@@ -261,18 +261,23 @@ export const NewOrderModal: React.FC<NewOrderModalProps> = ({
               {items.map((item, index) => (
                 <div key={index} className="grid grid-cols-12 gap-2 items-center bg-slate-50 p-2.5 rounded-lg border border-slate-200">
                   <div className="col-span-12 sm:col-span-4">
-                    <label className="block text-[10px] font-bold text-slate-500 mb-0.5">प्रोडक्ट</label>
+                    <label className="block text-[10px] font-bold text-slate-500 mb-0.5">
+                      ब्रांड व प्रोडक्ट कैटेगरी
+                    </label>
                     <select
                       value={item.productId}
                       onChange={(e) => handleItemChange(index, 'productId', e.target.value)}
-                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg"
+                      className="w-full px-2 py-1.5 text-xs bg-white border border-slate-300 rounded-lg font-medium"
                     >
                       {products.map((p) => (
                         <option key={p.id} value={p.id}>
-                          {p.nameHindi}
+                          {p.nameHindi} — {p.brand}
                         </option>
                       ))}
                     </select>
+                    <span className="text-[10px] text-amber-800 font-semibold block mt-0.5">
+                      ब्रांड: {products.find((p) => p.id === item.productId)?.brand || 'Tejstha'}
+                    </span>
                   </div>
 
                   <div className="col-span-4 sm:col-span-2">

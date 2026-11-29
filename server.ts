@@ -20,6 +20,11 @@ import {
   INITIAL_STAFF,
 } from './src/data/initialData.ts';
 import { applyErpMutation } from './shared/erpSyncReducer.ts';
+import {
+  buildDefaultErpState,
+  isUntouchedDefaultState,
+  migrateErpState,
+} from './shared/erpSyncMerge.ts';
 import type {
   ConnectedDevice,
   LiveActivityEvent,
@@ -66,19 +71,7 @@ function sanitizeRoomId(raw: string): string {
 }
 
 function createDefaultState(): SyncableErpState {
-  return {
-    version: '2.4.0',
-    timestamp: new Date().toISOString(),
-    settings: INITIAL_SETTINGS,
-    products: INITIAL_PRODUCTS,
-    rawStock: INITIAL_RAW_STOCK,
-    bagStock: INITIAL_BAG_STOCK,
-    customers: INITIAL_CUSTOMERS,
-    orders: INITIAL_ORDERS,
-    production: INITIAL_PRODUCTION,
-    expenses: INITIAL_EXPENSES,
-    staff: INITIAL_STAFF,
-  };
+  return buildDefaultErpState();
 }
 
 function getRoomFilePath(roomId: string): string {
@@ -95,11 +88,13 @@ function loadOrCreateRoom(rawRoomId: string): PersistedRoomData {
     try {
       const parsed = JSON.parse(fs.readFileSync(filePath, 'utf-8')) as PersistedRoomData;
       if (parsed && parsed.state && Array.isArray(parsed.state.orders)) {
+        const migratedState = migrateErpState(parsed.state);
+        const hasRealData = !isUntouchedDefaultState(migratedState);
         const room: PersistedRoomData = {
           roomId,
           seq: typeof parsed.seq === 'number' ? parsed.seq : 0,
-          hasMasterSeed: Boolean(parsed.hasMasterSeed),
-          state: parsed.state,
+          hasMasterSeed: Boolean(parsed.hasMasterSeed) || hasRealData,
+          state: migratedState,
           recentEvents: Array.isArray(parsed.recentEvents) ? parsed.recentEvents : [],
           processedMutationIds: Array.isArray(parsed.processedMutationIds) ? parsed.processedMutationIds : [],
           processedPaymentIds: Array.isArray(parsed.processedPaymentIds) ? parsed.processedPaymentIds : [],
@@ -127,20 +122,24 @@ function loadOrCreateRoom(rawRoomId: string): PersistedRoomData {
 
 const pendingSaveTimers = new Map<string, NodeJS.Timeout>();
 
+function writeRoomSnapshotSync(room: PersistedRoomData): void {
+  const filePath = getRoomFilePath(room.roomId);
+  const snapshot: PersistedRoomData = {
+    ...room,
+    processedMutationIds: room.processedMutationIds.slice(-500),
+    processedPaymentIds: room.processedPaymentIds.slice(-500),
+    recentEvents: room.recentEvents.slice(0, 60),
+  };
+  fs.writeFileSync(filePath, JSON.stringify(snapshot));
+}
+
 function scheduleRoomSave(room: PersistedRoomData): void {
   const existingTimer = pendingSaveTimers.get(room.roomId);
   if (existingTimer) clearTimeout(existingTimer);
 
   const timer = setTimeout(() => {
     try {
-      const filePath = getRoomFilePath(room.roomId);
-      const snapshot: PersistedRoomData = {
-        ...room,
-        processedMutationIds: room.processedMutationIds.slice(-500),
-        processedPaymentIds: room.processedPaymentIds.slice(-500),
-        recentEvents: room.recentEvents.slice(0, 60),
-      };
-      fs.writeFileSync(filePath, JSON.stringify(snapshot));
+      writeRoomSnapshotSync(room);
     } catch (err) {
       console.error(`Failed saving room ${room.roomId}:`, err);
     } finally {
@@ -149,6 +148,21 @@ function scheduleRoomSave(room: PersistedRoomData): void {
   }, 150);
 
   pendingSaveTimers.set(room.roomId, timer);
+}
+
+function flushAllPendingRoomsSync(): void {
+  for (const [roomId, timer] of pendingSaveTimers.entries()) {
+    clearTimeout(timer);
+    pendingSaveTimers.delete(roomId);
+    const room = rooms.get(roomId);
+    if (room) {
+      try {
+        writeRoomSnapshotSync(room);
+      } catch (err) {
+        console.error(`Failed flushing room ${roomId}:`, err);
+      }
+    }
+  }
 }
 
 function getRoomDevices(roomId: string): ConnectedDevice[] {
@@ -481,9 +495,15 @@ async function startServer() {
       httpDevices.set(deviceId, { roomId, device, expiresAt: Date.now() + 30_000 });
     }
 
-    if (!room.hasMasterSeed && deviceRole === 'master' && initialMasterState) {
+    // Only seed room from joining device if it actually carries non-default user data
+    // AND the room does not already hold real user data (prevents fresh tabs from resetting old data!)
+    if (
+      initialMasterState &&
+      !isUntouchedDefaultState(initialMasterState) &&
+      (!room.hasMasterSeed || isUntouchedDefaultState(room.state))
+    ) {
       room.state = {
-        ...initialMasterState,
+        ...migrateErpState(initialMasterState),
         timestamp: now,
       };
       room.hasMasterSeed = true;
@@ -496,7 +516,7 @@ async function startServer() {
         actorName: deviceName || 'मालिक (Master)',
         actorRole: userRole || 'admin',
         category: 'sync',
-        title: 'मुख्य मोबाइल सर्वर कनेक्ट हुआ',
+        title: 'पुराना व मुख्य डेटा सर्वर पर सुरक्षित सिंक हुआ',
         detail: `${room.state.orders.length} ऑर्डर व ${room.state.customers.length} ग्राहक सिंक किए गए`,
       };
       room.recentEvents = [seedEvent, ...room.recentEvents].slice(0, 60);
@@ -587,6 +607,16 @@ async function startServer() {
       return;
     }
 
+    // Protect against an accidental master:push_full_state carrying untouched defaults overwriting real user data
+    if (
+      envelope.action.type === 'master:push_full_state' &&
+      isUntouchedDefaultState(envelope.action.fullState) &&
+      !isUntouchedDefaultState(room.state)
+    ) {
+      res.json({ ok: true, seq: room.seq, applied: false });
+      return;
+    }
+
     const paymentSet = new Set(room.processedPaymentIds);
     const result = applyErpMutation(room.state, envelope.action, paymentSet);
 
@@ -606,7 +636,7 @@ async function startServer() {
     if (
       envelope.action.type === 'master:push_full_state' ||
       envelope.action.type === 'master:reset_factory' ||
-      envelope.actorRole === 'admin'
+      !isUntouchedDefaultState(room.state)
     ) {
       room.hasMasterSeed = true;
     }
@@ -1256,10 +1286,14 @@ async function startServer() {
 
         clients.set(ws, { ws, roomId, device });
 
-        // If server room has never been seeded by Master Mobile yet and joining device is Master
-        if (!room.hasMasterSeed && msg.deviceRole === 'master' && msg.initialMasterState) {
+        // If server room has never been seeded with real data yet and joining device carries real user data
+        if (
+          msg.initialMasterState &&
+          !isUntouchedDefaultState(msg.initialMasterState) &&
+          (!room.hasMasterSeed || isUntouchedDefaultState(room.state))
+        ) {
           room.state = {
-            ...msg.initialMasterState,
+            ...migrateErpState(msg.initialMasterState),
             timestamp: now,
           };
           room.hasMasterSeed = true;
@@ -1272,7 +1306,7 @@ async function startServer() {
             actorName: msg.deviceName || 'मालिक (Master)',
             actorRole: msg.userRole,
             category: 'sync',
-            title: 'मुख्य मोबाइल सर्वर कनेक्ट हुआ',
+            title: 'पुराना व मुख्य डेटा सर्वर पर सुरक्षित सिंक हुआ',
             detail: `${room.state.orders.length} ऑर्डर व ${room.state.customers.length} ग्राहक सिंक किए गए`,
           };
           room.recentEvents = [seedEvent, ...room.recentEvents].slice(0, 60);
@@ -1515,6 +1549,15 @@ export function createHotContext() {
 
   server.listen(PORT, '0.0.0.0', () => {
     console.log(`TEJ FOOD PRODUCTS ERP Server listening on http://0.0.0.0:${PORT}`);
+  });
+
+  process.on('SIGINT', () => {
+    flushAllPendingRoomsSync();
+    process.exit(0);
+  });
+  process.on('SIGTERM', () => {
+    flushAllPendingRoomsSync();
+    process.exit(0);
   });
 }
 

@@ -26,4 +26,11 @@
     box-shadow: none !important;
     border: none !important;
   }
+  .print-modal-root {
+    position: static !important;
+    overflow: visible !important;
+    background: white !important;
+    padding: 0 !important;
+    display: block !important;
+  }
 }

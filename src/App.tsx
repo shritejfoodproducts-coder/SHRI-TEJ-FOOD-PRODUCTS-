@@ -79,6 +79,7 @@ export default function App() {
   const [newCustomerDefaultType, setNewCustomerDefaultType] = useState<'wholesaler' | 'retailer'>('retailer');
   const [showReceivePaymentModal, setShowReceivePaymentModal] = useState(false);
   const [receivePaymentCustId, setReceivePaymentCustId] = useState<string | undefined>(undefined);
+  const [receivePaymentOrderId, setReceivePaymentOrderId] = useState<string | undefined>(undefined);
   const [salesmanLedgerTargetId, setSalesmanLedgerTargetId] = useState<string | undefined>(undefined);
   const [showRoleSwitcherModal, setShowRoleSwitcherModal] = useState(false);
   const [showInstallModal, setShowInstallModal] = useState(false);
@@ -153,6 +154,16 @@ export default function App() {
     staff[0];
   const activePermissions = getEffectivePermissions(activeStaffMember, currentRole);
   const canManageStaff = currentRole === 'admin' || activePermissions.manageStaff;
+
+  const liveSelectedOrderForInvoice = selectedOrderForInvoice
+    ? orders.find((o) => o.id === selectedOrderForInvoice.id) || selectedOrderForInvoice
+    : null;
+
+  const openReceivePaymentModal = useCallback((customerId?: string, orderId?: string) => {
+    setReceivePaymentCustId(customerId);
+    setReceivePaymentOrderId(orderId);
+    setShowReceivePaymentModal(true);
+  }, []);
 
   const isTabAllowed = useCallback(
     (tab: ActiveTab): boolean => {
@@ -314,6 +325,7 @@ export default function App() {
   const handlePaymentReceived = (payment: CustomerPaymentRecord) => {
     runMutation({ type: 'payment:receive', payment });
     setShowReceivePaymentModal(false);
+    setReceivePaymentOrderId(undefined);
   };
 
   const handleOrderStatusUpdate = (orderId: string, newStatus: OrderStatus) => {
@@ -548,10 +560,7 @@ export default function App() {
           setShowNewOrderModal(true);
         }}
         onOpenNewProduction={() => setShowNewProductionModal(true)}
-        onOpenReceivePayment={() => {
-          setReceivePaymentCustId(undefined);
-          setShowReceivePaymentModal(true);
-        }}
+        onOpenReceivePayment={() => openReceivePaymentModal()}
         onNavigateToInventory={() => setActiveTab('inventory')}
         onNavigateToSettings={() => setActiveTab('settings')}
         onOpenInstallModal={() => handleOpenInstallModal('apk')}
@@ -592,10 +601,7 @@ export default function App() {
                 setShowNewOrderModal(true);
               }}
               onOpenNewProduction={() => setShowNewProductionModal(true)}
-              onOpenReceivePayment={() => {
-                setReceivePaymentCustId(undefined);
-                setShowReceivePaymentModal(true);
-              }}
+              onOpenReceivePayment={() => openReceivePaymentModal()}
               onSelectOrder={setSelectedOrderForInvoice}
             />
           )}
@@ -622,10 +628,7 @@ export default function App() {
                 );
                 setShowNewCustomerModal(true);
               }}
-              onOpenReceivePayment={(custId) => {
-                setReceivePaymentCustId(custId);
-                setShowReceivePaymentModal(true);
-              }}
+              onOpenReceivePayment={(custId, ordId) => openReceivePaymentModal(custId, ordId)}
               onSelectOrder={setSelectedOrderForInvoice}
               onUpdateCustomer={activePermissions.editCustomers ? handleCustomerUpdated : undefined}
               onDeleteCustomer={activePermissions.editCustomers ? handleCustomerDeleted : undefined}
@@ -652,10 +655,7 @@ export default function App() {
                 setNewCustomerDefaultType('retailer');
                 setShowNewCustomerModal(true);
               }}
-              onOpenReceivePayment={(custId) => {
-                setReceivePaymentCustId(custId);
-                setShowReceivePaymentModal(true);
-              }}
+              onOpenReceivePayment={(custId) => openReceivePaymentModal(custId)}
             />
           )}
 
@@ -685,7 +685,10 @@ export default function App() {
           {activeTab === 'orders' && (
             <OrderView
               orders={orders}
+              products={products}
               staff={staff}
+              companyName={settings.companyName}
+              canReceivePayment={activePermissions.receivePayment}
               onOpenNewOrder={() => {
                 setNewOrderCustomerId(undefined);
                 setShowNewOrderModal(true);
@@ -694,14 +697,18 @@ export default function App() {
               onUpdateOrderStatus={handleOrderStatusUpdate}
               onUpdateOrder={activePermissions.editOrders ? handleOrderUpdated : undefined}
               onDeleteOrder={activePermissions.editOrders ? handleOrderDeleted : undefined}
+              onOpenReceivePayment={openReceivePaymentModal}
             />
           )}
 
           {activeTab === 'delivery' && (
             <DeliveryView
               orders={orders}
+              companyName={settings.companyName}
+              canReceivePayment={activePermissions.receivePayment}
               onUpdateOrderStatus={handleOrderStatusUpdate}
               onSelectOrder={setSelectedOrderForInvoice}
+              onOpenReceivePayment={openReceivePaymentModal}
             />
           )}
 
@@ -807,11 +814,20 @@ export default function App() {
       />
 
       {/* Interactive Modals */}
-      {selectedOrderForInvoice && (
+      {liveSelectedOrderForInvoice && (
         <InvoiceModal
-          order={selectedOrderForInvoice}
+          order={liveSelectedOrderForInvoice}
           settings={settings}
           onSaveSettings={handleSaveSettings}
+          onBackToCreateOrder={() => {
+            setSelectedOrderForInvoice(null);
+            setShowNewOrderModal(true);
+          }}
+          onAddPayment={
+            activePermissions.receivePayment
+              ? (ord) => openReceivePaymentModal(ord.customerId, ord.id)
+              : undefined
+          }
           onClose={() => setSelectedOrderForInvoice(null)}
         />
       )}
@@ -860,8 +876,14 @@ export default function App() {
       {showReceivePaymentModal && (
         <ReceivePaymentModal
           customers={customers}
+          orders={orders}
           selectedCustomerId={receivePaymentCustId}
-          onClose={() => setShowReceivePaymentModal(false)}
+          selectedOrderId={receivePaymentOrderId}
+          defaultReceivedBy={activeStaffMember?.name}
+          onClose={() => {
+            setShowReceivePaymentModal(false);
+            setReceivePaymentOrderId(undefined);
+          }}
           onSubmit={handlePaymentReceived}
         />
       )}

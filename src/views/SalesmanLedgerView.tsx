@@ -25,7 +25,6 @@ import {
   Plus,
   CheckCircle2,
   Clock,
-  Phone,
   MapPin,
   Award,
   Wallet,
@@ -34,6 +33,7 @@ import {
   X,
   UserCheck,
 } from 'lucide-react';
+import { CustomerPhoneAction } from '../components/CustomerPhoneAction';
 
 interface SalesmanLedgerViewProps {
   staffList: UserProfile[];
@@ -389,8 +389,8 @@ export const SalesmanLedgerView: React.FC<SalesmanLedgerViewProps> = ({
   const periodLabel =
     monthMode === 'all' ? 'सभी महीने (All Time)' : formatMonthLabel(selectedMonth);
 
-  const handleShareSalesmanReport = () => {
-    if (!selectedSalesman || !selectedStats) return;
+  const buildSalesmanReportHref = () => {
+    if (!selectedSalesman || !selectedStats) return '#';
     const topCustLines = customerBreakdownRows
       .filter((r) => r.orderCount > 0)
       .slice(0, 8)
@@ -398,24 +398,24 @@ export const SalesmanLedgerView: React.FC<SalesmanLedgerViewProps> = ({
         (r, i) =>
           `${i + 1}. ${r.customer.firmName}: ${r.orderCount} ऑर्डर (${r.bagsCount} बैग) = ₹${r.orderAmount.toLocaleString('en-IN')}`
       )
-      .join('%0A');
+      .join('\n');
 
     const msg =
-      `*${settings.companyName}* - ${settings.brandName} आटा%0A` +
-      `📊 *सेल्समैन फील्ड, सैलरी व कमीशन रिपोर्ट*%0A` +
-      `👤 *सेल्समैन*: ${selectedSalesman.name}%0A` +
-      `📅 *अवधि*: ${periodLabel}%0A` +
-      `--------------------------------%0A` +
-      `🏪 *जोड़े गए कुल ग्राहक/डीलर*: ${selectedStats.customersAdded.length} (${selectedStats.activeCustomerCount} सक्रिय)%0A` +
-      `📦 *कुल ऑर्डर्स*: ${selectedStats.orderCount} ऑर्डर (${selectedStats.totalBags} बैग • डिलीवर्ड: ${selectedStats.deliveredOrderCount})%0A` +
-      `💰 *कुल ऑर्डर राशि*: ₹${selectedStats.totalAmount.toLocaleString('en-IN')}%0A` +
-      `💵 *मूल सैलरी*: ₹${selectedBaseSalary.toLocaleString('en-IN')}%0A` +
-      `🏅 *डिलीवर्ड कमीशन*: +₹${selectedStats.deliveredCommissionTotal.toLocaleString('en-IN')} (${formatCommissionRuleHindi(selectedSalesman)})%0A` +
-      `💳 *कुल देय सैलरी*: ₹${selectedTotalPayableSalary.toLocaleString('en-IN')}%0A` +
-      (topCustLines ? `--------------------------------%0A*ग्राहक-वार ऑर्डर:*%0A${topCustLines}%0A` : '') +
-      `--------------------------------%0ATEJ FOOD PRODUCTS ERP`;
+      `*${settings.companyName}* - ${settings.brandName} आटा\n` +
+      `📊 *सेल्समैन फील्ड, सैलरी व कमीशन रिपोर्ट*\n` +
+      `👤 *सेल्समैन*: ${selectedSalesman.name}\n` +
+      `📅 *अवधि*: ${periodLabel}\n` +
+      `--------------------------------\n` +
+      `🏪 *जोड़े गए कुल ग्राहक/डीलर*: ${selectedStats.customersAdded.length} (${selectedStats.activeCustomerCount} सक्रिय)\n` +
+      `📦 *कुल ऑर्डर्स*: ${selectedStats.orderCount} ऑर्डर (${selectedStats.totalBags} बैग • डिलीवर्ड: ${selectedStats.deliveredOrderCount})\n` +
+      `💰 *कुल ऑर्डर राशि*: ₹${selectedStats.totalAmount.toLocaleString('en-IN')}\n` +
+      `💵 *मूल सैलरी*: ₹${selectedBaseSalary.toLocaleString('en-IN')}\n` +
+      `🏅 *डिलीवर्ड कमीशन*: +₹${selectedStats.deliveredCommissionTotal.toLocaleString('en-IN')} (${formatCommissionRuleHindi(selectedSalesman)})\n` +
+      `💳 *कुल देय सैलरी*: ₹${selectedTotalPayableSalary.toLocaleString('en-IN')}\n` +
+      (topCustLines ? `--------------------------------\n*ग्राहक-वार ऑर्डर:*\n${topCustLines}\n` : '') +
+      `--------------------------------\nTEJ FOOD PRODUCTS ERP`;
 
-    window.open(`https://api.whatsapp.com/send?text=${msg}`, '_blank');
+    return `https://wa.me/?text=${encodeURIComponent(msg)}`;
   };
 
   return (
@@ -699,14 +699,15 @@ export const SalesmanLedgerView: React.FC<SalesmanLedgerViewProps> = ({
                       <span>+ नया खाता जोड़ें</span>
                     </button>
                   )}
-                  <button
-                    type="button"
-                    onClick={handleShareSalesmanReport}
+                  <a
+                    href={buildSalesmanReportHref()}
+                    target="_blank"
+                    rel="noopener noreferrer"
                     className="px-3 py-2 bg-emerald-600 hover:bg-emerald-700 text-white rounded-xl text-xs font-bold flex items-center gap-1.5 transition cursor-pointer"
                   >
                     <Share2 className="w-3.5 h-3.5" />
                     <span>WhatsApp रिपोर्ट</span>
-                  </button>
+                  </a>
                 </div>
               </div>
 
@@ -864,10 +865,13 @@ export const SalesmanLedgerView: React.FC<SalesmanLedgerViewProps> = ({
                                     </div>
                                     <div className="text-[11px] text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-0.5 mt-0.5">
                                       <span>श्री {customer.name}</span>
-                                      <span className="inline-flex items-center gap-0.5 font-mono">
-                                        <Phone className="w-3 h-3 text-slate-400" />
-                                        {customer.phone}
-                                      </span>
+                                      <CustomerPhoneAction
+                                        phone={customer.phone}
+                                        customerName={customer.name}
+                                        firmName={customer.firmName}
+                                        dueAmount={customer.currentDue}
+                                        companyName={settings.companyName}
+                                      />
                                       <span className="inline-flex items-center gap-0.5">
                                         <MapPin className="w-3 h-3 text-slate-400" />
                                         {customer.city}
@@ -999,9 +1003,16 @@ export const SalesmanLedgerView: React.FC<SalesmanLedgerViewProps> = ({
                                 <span className="font-bold text-slate-900 block">
                                   {ord.customerFirm}
                                 </span>
-                                <span className="text-[11px] text-slate-600">
+                                <span className="text-[11px] text-slate-600 block">
                                   श्री {ord.customerName}
                                 </span>
+                                <CustomerPhoneAction
+                                  phone={ord.customerPhone}
+                                  customerName={ord.customerName}
+                                  firmName={ord.customerFirm}
+                                  dueAmount={ord.dueAmount}
+                                  companyName={settings.companyName}
+                                />
                               </td>
                               <td className="py-3 px-3">
                                 {ord.items.map((item, idx) => (

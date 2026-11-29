@@ -25,6 +25,7 @@ import {
 } from 'lucide-react';
 import { LocationPickerMap, CapturedMapLocation } from '../components/LocationPickerMap';
 import { CustomersMapOverview } from '../components/CustomersMapOverview';
+import { CustomerPhoneAction, normalizeIndianPhone } from '../components/CustomerPhoneAction';
 import { compressShopPhoto } from '../utils/imageCompress';
 import { buildGoogleMapsPlaceUrl } from '../utils/mapsConfig';
 
@@ -36,7 +37,7 @@ interface CustomerViewProps {
   sectionMode?: 'all' | 'wholesale' | 'retail';
   canReceivePayment?: boolean;
   onOpenNewCustomer: (defaultType?: 'wholesaler' | 'retailer') => void;
-  onOpenReceivePayment: (customerId?: string) => void;
+  onOpenReceivePayment: (customerId?: string, orderId?: string) => void;
   onSelectOrder: (order: Order) => void;
   onUpdateCustomer?: (customer: Customer) => void;
   onDeleteCustomer?: (customerId: string) => void;
@@ -139,23 +140,22 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
   const defaultModalType: 'wholesaler' | 'retailer' =
     sectionMode === 'wholesale' ? 'wholesaler' : 'retailer';
 
-  // WhatsApp reminder message
-  const handleSendReminder = (customer: Customer) => {
+  // Build WhatsApp reminder link (avoids window.open inside iframe/webview)
+  const buildReminderHref = (customer: Customer) => {
     const msg =
-      `*श्री ${customer.name} जी* (${customer.firmName})%0A` +
-      ` सादर प्रणाम! 🙏%0A%0A` +
-      `*${settings.companyName}* (${settings.brandName} आटा) की ओर से आपका खाता विवरण:%0A` +
-      `💰 *वर्तमान बकाया राशि*: ₹${customer.currentDue.toLocaleString('en-IN')}%0A%0A` +
-      `कृपया शेष राशि का भुगतान शीघ्र अति शीघ्र निम्नलिखित बैंक खाते या UPI पर करने की कृपा करें:%0A` +
-      `🏦 *बैंक*: ${settings.bankName}%0A` +
-      `A/C No: ${settings.accountNumber}%0A` +
-      `IFSC: ${settings.ifscCode}%0A` +
-      `📱 *UPI ID*: ${settings.upiId}%0A%0A` +
-      `धन्यवाद! 🙏%0A*${settings.companyName}* - फोन: ${settings.phone}`;
+      `*श्री ${customer.name} जी* (${customer.firmName})\n` +
+      `सादर प्रणाम! 🙏\n\n` +
+      `*${settings.companyName}* (${settings.brandName} आटा) की ओर से आपका खाता विवरण:\n` +
+      `💰 *वर्तमान बकाया राशि*: ₹${customer.currentDue.toLocaleString('en-IN')}\n\n` +
+      `कृपया शेष राशि का भुगतान शीघ्र अति शीघ्र निम्नलिखित बैंक खाते या UPI पर करने की कृपा करें:\n` +
+      `🏦 *बैंक*: ${settings.bankName}\n` +
+      `A/C No: ${settings.accountNumber}\n` +
+      `IFSC: ${settings.ifscCode}\n` +
+      `📱 *UPI ID*: ${settings.upiId}\n\n` +
+      `धन्यवाद! 🙏\n*${settings.companyName}* - फोन: ${settings.phone}`;
 
-    const cleanPhone = customer.phone.replace(/[^0-9]/g, '');
-    const phoneParam = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
-    window.open(`https://api.whatsapp.com/send?phone=${phoneParam}&text=${msg}`, '_blank');
+    const { waPhone } = normalizeIndianPhone(customer.phone);
+    return `https://wa.me/${waPhone}?text=${encodeURIComponent(msg)}`;
   };
 
   const startEditCustomer = (cust: Customer) => {
@@ -569,10 +569,15 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
 
                       <td className="py-3 px-3">
                         <div className="text-slate-600 space-y-0.5">
-                          <p className="flex items-center gap-1 font-mono font-medium text-slate-900">
-                            <Phone className="w-3 h-3 text-slate-400" />
-                            <span>+91 {cust.phone}</span>
-                          </p>
+                          <div>
+                            <CustomerPhoneAction
+                              phone={cust.phone}
+                              customerName={cust.name}
+                              firmName={cust.firmName}
+                              dueAmount={cust.currentDue}
+                              companyName={settings.companyName}
+                            />
+                          </div>
                           {cust.email && (
                             <p className="flex items-center gap-1 text-[11px] text-slate-600">
                               <Mail className="w-3 h-3 text-slate-400" />
@@ -644,14 +649,15 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
                       <td className="py-3 px-4 text-center">
                         <div className="flex items-center justify-center gap-1.5">
                           {cust.currentDue > 0 && (
-                            <button
-                              type="button"
-                              onClick={() => handleSendReminder(cust)}
+                            <a
+                              href={buildReminderHref(cust)}
+                              target="_blank"
+                              rel="noopener noreferrer"
                               title="WhatsApp पर बकाया तगादा भेजें"
-                              className="p-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white rounded-lg transition cursor-pointer"
+                              className="p-1.5 bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white rounded-lg transition cursor-pointer inline-flex items-center justify-center"
                             >
                               <Share2 className="w-3.5 h-3.5" />
-                            </button>
+                            </a>
                           )}
 
                           {canReceivePayment && (
@@ -1068,11 +1074,19 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
               <div>
                 <span className="text-[10px] uppercase font-bold text-amber-700">खाता लेजर विवरण</span>
                 <h3 className="text-lg font-black text-slate-900">{selectedCustomer.firmName}</h3>
-                <p className="text-xs text-slate-600">
-                  श्री {selectedCustomer.name} | फोन: +91 {selectedCustomer.phone}
-                  {selectedCustomer.email ? ` | ईमेल: ${selectedCustomer.email}` : ''} | पता:{' '}
-                  {selectedCustomer.address}, {selectedCustomer.city}
-                </p>
+                <div className="text-xs text-slate-600 flex flex-wrap items-center gap-x-2 gap-y-1">
+                  <span>श्री {selectedCustomer.name}</span>
+                  <span>|</span>
+                  <CustomerPhoneAction
+                    phone={selectedCustomer.phone}
+                    customerName={selectedCustomer.name}
+                    firmName={selectedCustomer.firmName}
+                    dueAmount={selectedCustomer.currentDue}
+                    companyName={settings.companyName}
+                  />
+                  {selectedCustomer.email ? <span>| ईमेल: {selectedCustomer.email}</span> : null}
+                  <span>| पता: {selectedCustomer.address}, {selectedCustomer.city}</span>
+                </div>
                 <div className="flex flex-wrap items-center gap-2 mt-1">
                   {selectedCustomer.entryByName && (
                     <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-800 border border-emerald-200 font-bold">
@@ -1128,14 +1142,15 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
                   <span>डिलीट</span>
                 </button>
               )}
-              <button
-                type="button"
-                onClick={() => handleSendReminder(selectedCustomer)}
+              <a
+                href={buildReminderHref(selectedCustomer)}
+                target="_blank"
+                rel="noopener noreferrer"
                 className="px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-bold flex items-center gap-1"
               >
                 <Share2 className="w-3.5 h-3.5" />
                 <span>WhatsApp तगादा</span>
-              </button>
+              </a>
               <button
                 type="button"
                 onClick={() => setSelectedCustomerId(null)}
@@ -1184,13 +1199,28 @@ export const CustomerView: React.FC<CustomerViewProps> = ({
                           {order.status}
                         </td>
                         <td className="py-2 px-3 text-center">
-                          <button
-                            type="button"
-                            onClick={() => onSelectOrder(order)}
-                            className="px-2 py-0.5 bg-slate-900 text-white rounded text-[10px] font-bold"
-                          >
-                            देखें
-                          </button>
+                          <div className="flex items-center justify-center gap-1.5">
+                            <button
+                              type="button"
+                              onClick={() => onSelectOrder(order)}
+                              className="px-2 py-0.5 bg-slate-900 text-white rounded text-[10px] font-bold cursor-pointer"
+                            >
+                              बिल / PDF
+                            </button>
+                            {canReceivePayment && order.status !== 'cancelled' && (
+                              <button
+                                type="button"
+                                onClick={() => onOpenReceivePayment(selectedCustomer.id, order.id)}
+                                className={`px-2 py-0.5 rounded text-[10px] font-bold cursor-pointer ${
+                                  order.dueAmount > 0
+                                    ? 'bg-emerald-600 text-white hover:bg-emerald-700'
+                                    : 'bg-emerald-50 text-emerald-800 border border-emerald-200 hover:bg-emerald-100'
+                                }`}
+                              >
+                                पेमेंट जोड़ें
+                              </button>
+                            )}
+                          </div>
                         </td>
                       </tr>
                     ))}

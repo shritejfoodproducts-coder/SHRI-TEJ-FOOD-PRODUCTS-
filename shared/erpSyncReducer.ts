@@ -84,14 +84,17 @@ export function applyErpMutation(
         return c;
       });
 
+      const sumItemQty = (items: Order['items'], productId: string, bagSize: BagSize) =>
+        items
+          .filter((i) => i.productId === productId && i.bagSize === bagSize)
+          .reduce((sum, i) => sum + (Number(i.quantity) || 0), 0);
+
       const nextBagStock = state.bagStock.map((b) => {
-        const matchedLine = normalizedOrder.items.find(
-          (i) => i.productId === b.productId && i.bagSize === b.bagSize
-        );
-        if (matchedLine) {
+        const addedQty = sumItemQty(normalizedOrder.items, b.productId, b.bagSize);
+        if (addedQty > 0) {
           return {
             ...b,
-            reservedCount: b.reservedCount + matchedLine.quantity,
+            reservedCount: b.reservedCount + addedQty,
           };
         }
         return b;
@@ -142,25 +145,45 @@ export function applyErpMutation(
         return c;
       });
 
-      let nextBagStock = state.bagStock;
-      if (updatedOrder.status !== 'delivered' && updatedOrder.status !== 'cancelled') {
-        nextBagStock = state.bagStock.map((b) => {
-          const oldItem = existing.items.find(
-            (i) => i.productId === b.productId && i.bagSize === b.bagSize
-          );
-          const newItem = updatedOrder.items.find(
-            (i) => i.productId === b.productId && i.bagSize === b.bagSize
-          );
-          const diff = (newItem ? newItem.quantity : 0) - (oldItem ? oldItem.quantity : 0);
-          if (diff !== 0) {
-            return {
-              ...b,
-              reservedCount: Math.max(0, b.reservedCount + diff),
-            };
-          }
-          return b;
-        });
-      }
+      const sumItemQty = (items: Order['items'], productId: string, bagSize: BagSize) =>
+        items
+          .filter((i) => i.productId === productId && i.bagSize === bagSize)
+          .reduce((sum, i) => sum + (Number(i.quantity) || 0), 0);
+
+      const oldReserves = existing.status !== 'delivered' && existing.status !== 'cancelled';
+      const newReserves =
+        normalizedUpdatedOrder.status !== 'delivered' &&
+        normalizedUpdatedOrder.status !== 'cancelled';
+      const becameDelivered =
+        existing.status !== 'delivered' && normalizedUpdatedOrder.status === 'delivered';
+      const revertedFromDelivered =
+        existing.status === 'delivered' && normalizedUpdatedOrder.status !== 'delivered';
+
+      const nextBagStock = state.bagStock.map((b) => {
+        const oldReservedQty = oldReserves
+          ? sumItemQty(existing.items, b.productId, b.bagSize)
+          : 0;
+        const newReservedQty = newReserves
+          ? sumItemQty(normalizedUpdatedOrder.items, b.productId, b.bagSize)
+          : 0;
+        const reservedDiff = newReservedQty - oldReservedQty;
+
+        let packedDiff = 0;
+        if (becameDelivered) {
+          packedDiff = -sumItemQty(normalizedUpdatedOrder.items, b.productId, b.bagSize);
+        } else if (revertedFromDelivered) {
+          packedDiff = sumItemQty(existing.items, b.productId, b.bagSize);
+        }
+
+        if (reservedDiff !== 0 || packedDiff !== 0) {
+          return {
+            ...b,
+            reservedCount: Math.max(0, b.reservedCount + reservedDiff),
+            packedCount: Math.max(0, b.packedCount + packedDiff),
+          };
+        }
+        return b;
+      });
 
       return {
         nextState: {
@@ -201,13 +224,13 @@ export function applyErpMutation(
       let nextBagStock = state.bagStock;
       if (orderToDelete.status !== 'delivered' && orderToDelete.status !== 'cancelled') {
         nextBagStock = state.bagStock.map((b) => {
-          const item = orderToDelete.items.find(
-            (i) => i.productId === b.productId && i.bagSize === b.bagSize
-          );
-          if (item) {
+          const removedQty = orderToDelete.items
+            .filter((i) => i.productId === b.productId && i.bagSize === b.bagSize)
+            .reduce((sum, i) => sum + (Number(i.quantity) || 0), 0);
+          if (removedQty > 0) {
             return {
               ...b,
-              reservedCount: Math.max(0, b.reservedCount - item.quantity),
+              reservedCount: Math.max(0, b.reservedCount - removedQty),
             };
           }
           return b;
@@ -262,14 +285,14 @@ export function applyErpMutation(
       let nextBagStock = state.bagStock;
       if (action.newStatus === 'delivered' && !wasDelivered) {
         nextBagStock = state.bagStock.map((b) => {
-          const matched = targetOrder.items.find(
-            (i) => i.productId === b.productId && i.bagSize === b.bagSize
-          );
-          if (matched) {
+          const matchedQty = targetOrder.items
+            .filter((i) => i.productId === b.productId && i.bagSize === b.bagSize)
+            .reduce((sum, i) => sum + (Number(i.quantity) || 0), 0);
+          if (matchedQty > 0) {
             return {
               ...b,
-              packedCount: Math.max(0, b.packedCount - matched.quantity),
-              reservedCount: Math.max(0, b.reservedCount - matched.quantity),
+              packedCount: Math.max(0, b.packedCount - matchedQty),
+              reservedCount: Math.max(0, b.reservedCount - matchedQty),
             };
           }
           return b;
@@ -319,17 +342,42 @@ export function applyErpMutation(
         return c;
       });
 
+      const nextOrders = payment.orderId
+        ? state.orders.map((o) => {
+            if (o.id !== payment.orderId) return o;
+            const nextPaid = Math.max(0, (o.paidAmount || 0) + payment.amount);
+            const nextDue = Math.max(0, (o.totalAmount || 0) - nextPaid);
+            const nextMode =
+              nextDue === 0
+                ? payment.paymentMode
+                : nextPaid > 0
+                ? 'partial'
+                : o.paymentMode;
+            return {
+              ...o,
+              paidAmount: nextPaid,
+              dueAmount: nextDue,
+              paymentMode: nextMode,
+            };
+          })
+        : state.orders;
+
+      const linkedOrder = payment.orderId
+        ? nextOrders.find((o) => o.id === payment.orderId)
+        : undefined;
+
       return {
         nextState: {
           ...state,
           timestamp: nowIso,
           customers: nextCustomers,
+          orders: nextOrders,
         },
         applied: true,
         activityMeta: {
           category: 'payment',
           title: `भुगतान प्राप्त: ₹${payment.amount.toLocaleString('en-IN')}`,
-          detail: `${payment.customerName} (${payment.paymentMode.toUpperCase()})`,
+          detail: `${payment.customerName}${linkedOrder ? ` • बिल ${linkedOrder.invoiceNumber}` : ''} (${payment.paymentMode.toUpperCase()})`,
         },
       };
     }

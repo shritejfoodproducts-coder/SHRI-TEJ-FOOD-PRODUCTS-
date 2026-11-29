@@ -1,42 +1,46 @@
 import React, { useState, useEffect, useRef } from 'react';
 import { Order, CompanySettings } from '../types/erp';
-import { 
-  Printer, 
-  Share2, 
-  X, 
-  Phone, 
-  MapPin, 
-  QrCode, 
-  Upload, 
-  Image as ImageIcon, 
-  Check, 
-  RotateCcw, 
-  Sliders, 
-  Save, 
-  Sparkles,
-  Info
+import {
+  Printer,
+  Share2,
+  X,
+  Phone,
+  MapPin,
+  QrCode,
+  Upload,
+  Image as ImageIcon,
+  Sliders,
+  Save,
+  Download,
+  ArrowLeft,
+  IndianRupee,
+  Loader2,
 } from 'lucide-react';
 import QRCode from 'qrcode';
+import { toPng } from 'html-to-image';
+import { jsPDF } from 'jspdf';
+import { CustomerPhoneAction, normalizeIndianPhone } from './CustomerPhoneAction';
 
 interface InvoiceModalProps {
   order: Order | null;
   settings: CompanySettings;
   onSaveSettings?: (settings: CompanySettings) => void;
+  onBackToCreateOrder?: () => void;
+  onAddPayment?: (order: Order) => void;
   onClose: () => void;
 }
 
-export const InvoiceModal: React.FC<InvoiceModalProps> = ({ 
-  order, 
-  settings, 
-  onSaveSettings, 
-  onClose 
+export const InvoiceModal: React.FC<InvoiceModalProps> = ({
+  order,
+  settings,
+  onSaveSettings,
+  onBackToCreateOrder,
+  onAddPayment,
+  onClose,
 }) => {
-  if (!order) return null;
-
-  const isGst = order.billType === 'gst';
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const invoiceDocRef = useRef<HTMLDivElement>(null);
 
-  // QR Code configuration states (supports qrCodeBase64 stored in settings)
   const savedBase64 = settings.qrCodeBase64 || settings.customQrCodeUrl || '';
   const [qrMode, setQrMode] = useState<'dynamic_upi' | 'custom_image'>(
     settings.qrCodeType || (savedBase64 ? 'custom_image' : 'dynamic_upi')
@@ -46,12 +50,17 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
   const [dynamicQrDataUrl, setDynamicQrDataUrl] = useState<string>('');
   const [showQrControls, setShowQrControls] = useState<boolean>(false);
   const [savedSettingsSuccess, setSavedSettingsSuccess] = useState<boolean>(false);
+  const [isDownloadingPdf, setIsDownloadingPdf] = useState<boolean>(false);
+  const [actionError, setActionError] = useState<string | null>(null);
 
-  // Determine payable amount for QR
-  const payableAmount = order.dueAmount > 0 ? order.dueAmount : order.totalAmount;
+  const payableAmount = order
+    ? order.dueAmount > 0
+      ? order.dueAmount
+      : order.totalAmount
+    : 0;
 
-  // Generate dynamic QR whenever bank details, UPI ID or order amount changes
   useEffect(() => {
+    if (!order) return;
     const generateUpiQr = async () => {
       try {
         const upiId = (settings.upiId || 'shritejfood@sbi').trim();
@@ -67,7 +76,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
           width: 300,
           margin: 1,
           color: {
-            dark: '#0f172a', // Slate 900
+            dark: '#0f172a',
             light: '#ffffff',
           },
           errorCorrectionLevel: 'M',
@@ -79,18 +88,22 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     };
 
     generateUpiQr();
-  }, [settings.upiId, settings.companyName, order.invoiceNumber, payableAmount, includeAmountInQr]);
+  }, [settings.upiId, settings.companyName, order, payableAmount, includeAmountInQr]);
 
-  // Handle uploading custom QR code image
+  if (!order) return null;
+
+  const isGst = order.billType === 'gst';
+
   const handleImageUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     if (!file.type.startsWith('image/')) {
-      alert('कृपया केवल इमेज (JPG, PNG, WebP) फ़ाइल चुनें।');
+      setActionError('कृपया केवल इमेज (JPG, PNG, WebP) फ़ाइल चुनें।');
       return;
     }
 
+    setActionError(null);
     const reader = new FileReader();
     reader.onload = (event) => {
       const result = event.target?.result as string;
@@ -102,7 +115,6 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     reader.readAsDataURL(file);
   };
 
-  // Save custom QR image to company settings so it reflects across all invoices
   const handleSaveQrToSettings = () => {
     if (!onSaveSettings) return;
     const updated: CompanySettings = {
@@ -120,93 +132,206 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
     window.print();
   };
 
-  const handleShareWhatsApp = () => {
+  const handleDownloadPdf = async () => {
+    if (!invoiceDocRef.current || isDownloadingPdf) return;
+    setActionError(null);
+    setIsDownloadingPdf(true);
+    try {
+      const dataUrl = await toPng(invoiceDocRef.current, {
+        backgroundColor: '#ffffff',
+        pixelRatio: 2,
+        cacheBust: true,
+        filter: (node) =>
+          !(node instanceof HTMLElement && node.classList.contains('no-print')),
+      });
+
+      const img = new Image();
+      img.src = dataUrl;
+      await new Promise<void>((resolve, reject) => {
+        img.onload = () => resolve();
+        img.onerror = () => reject(new Error('बिल इमेज लोड नहीं हो सकी।'));
+      });
+
+      const pdf = new jsPDF({
+        orientation: 'portrait',
+        unit: 'mm',
+        format: 'a4',
+      });
+
+      const pageWidth = pdf.internal.pageSize.getWidth();
+      const pageHeight = pdf.internal.pageSize.getHeight();
+      const margin = 8;
+      const maxW = pageWidth - margin * 2;
+      const maxH = pageHeight - margin * 2;
+
+      let renderW = maxW;
+      let renderH = (img.height * renderW) / img.width;
+      if (renderH > maxH) {
+        const scale = maxH / renderH;
+        renderW *= scale;
+        renderH = maxH;
+      }
+
+      const xOffset = (pageWidth - renderW) / 2;
+      pdf.addImage(dataUrl, 'PNG', xOffset, margin, renderW, renderH, undefined, 'FAST');
+
+      const safeInvoiceNo = (order.invoiceNumber || order.id).replace(/[^a-zA-Z0-9_-]/g, '_');
+      pdf.save(`TEJ_Bill_${safeInvoiceNo}.pdf`);
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'PDF जनरेट नहीं हो सका';
+      setActionError(`PDF डाउनलोड त्रुटि: ${msg} — आप "प्रिंट" विकल्प से Save as PDF भी कर सकते हैं।`);
+    } finally {
+      setIsDownloadingPdf(false);
+    }
+  };
+
+  const buildWhatsAppHref = () => {
     const totalBags = order.items.reduce((s, i) => s + i.quantity, 0);
     const itemListText = order.items
-      .map(i => `• ${i.productName} (${i.bagSize} KG) x ${i.quantity} बैग = ₹${i.totalAmount}`)
-      .join('%0A');
+      .map((i) => `• ${i.productName} (${i.bagSize} KG) x ${i.quantity} बैग = ₹${i.totalAmount}`)
+      .join('\n');
 
     const upiLink = `upi://pay?pa=${settings.upiId}&pn=${encodeURIComponent(settings.companyName)}&am=${payableAmount}&cu=INR`;
 
-    const msg = `*${settings.companyName}* - ${settings.brandName}%0A` +
-      `🧾 *${isGst ? 'टैक्स इनवॉइस' : 'डिलीवरी चालान'}*: ${order.invoiceNumber}%0A` +
-      `📅 *तारीख*: ${order.date}%0A` +
-      `👤 *ग्राहक*: ${order.customerFirm} (${order.customerName})%0A` +
-      `--------------------------------%0A` +
-      `📦 *सामान विवरण (कुल ${totalBags} बैग)*:%0A${itemListText}%0A` +
-      `--------------------------------%0A` +
-      `💰 *कुल बिल*: ₹${order.totalAmount}%0A` +
-      `✅ *प्राप्त राशि*: ₹${order.paidAmount}%0A` +
-      `⚠️ *शेष बकाया राशि*: ₹${order.dueAmount}%0A` +
-      `--------------------------------%0A` +
-      `🏦 *बैंक खाता विवरण (Bank Details)*:%0A` +
-      `बैंक: ${settings.bankName}%0A` +
-      `A/C: ${settings.accountNumber} | IFSC: ${settings.ifscCode}%0A` +
-      `📱 *UPI ID*: ${settings.upiId}%0A` +
-      `🔗 *UPI भुगतान लिंक*: ${upiLink}%0A%0A` +
+    const msg =
+      `*${settings.companyName}* - ${settings.brandName}\n` +
+      `🧾 *${isGst ? 'टैक्स इनवॉइस' : 'डिलीवरी चालान'}*: ${order.invoiceNumber}\n` +
+      `📅 *तारीख*: ${order.date}\n` +
+      `👤 *ग्राहक*: ${order.customerFirm} (${order.customerName})\n` +
+      `--------------------------------\n` +
+      `📦 *सामान विवरण (कुल ${totalBags} बैग)*:\n${itemListText}\n` +
+      `--------------------------------\n` +
+      `💰 *कुल बिल*: ₹${order.totalAmount}\n` +
+      `✅ *प्राप्त राशि*: ₹${order.paidAmount}\n` +
+      `⚠️ *शेष बकाया राशि*: ₹${order.dueAmount}\n` +
+      `--------------------------------\n` +
+      `🏦 *बैंक खाता विवरण (Bank Details)*:\n` +
+      `बैंक: ${settings.bankName}\n` +
+      `A/C: ${settings.accountNumber} | IFSC: ${settings.ifscCode}\n` +
+      `📱 *UPI ID*: ${settings.upiId}\n` +
+      `🔗 *UPI भुगतान लिंक*: ${upiLink}\n\n` +
       `धन्यवाद! 🙏 *${settings.companyName}*`;
 
-    const cleanPhone = order.customerPhone.replace(/[^0-9]/g, '');
-    const phoneParam = cleanPhone.length === 10 ? `91${cleanPhone}` : cleanPhone;
-    window.open(`https://api.whatsapp.com/send?phone=${phoneParam}&text=${msg}`, '_blank');
+    const { waPhone } = normalizeIndianPhone(order.customerPhone);
+    return `https://wa.me/${waPhone}?text=${encodeURIComponent(msg)}`;
   };
 
-  // The active QR image to display in invoice
   const activeQrSrc = qrMode === 'custom_image' && customQrImage ? customQrImage : dynamicQrDataUrl;
 
   return (
-    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 print:p-0">
-      <div className="bg-white w-full max-w-3xl rounded-2xl shadow-2xl overflow-hidden print:shadow-none print:rounded-none">
-        
+    <div className="fixed inset-0 z-50 overflow-y-auto bg-slate-900/60 backdrop-blur-xs flex items-start sm:items-center justify-center p-2 sm:p-4 print-modal-root">
+      <div className="bg-white w-full max-w-3xl rounded-2xl shadow-2xl overflow-hidden print:shadow-none print:rounded-none my-auto">
         {/* Modal Action Bar (Hidden in Print) */}
-        <div className="bg-slate-900 text-white px-4 sm:px-6 py-3.5 flex flex-wrap items-center justify-between gap-2 no-print border-b border-slate-800">
-          <div className="flex items-center gap-2">
-            <span className={`px-2.5 py-1 text-xs font-semibold rounded-full ${
-              isGst ? 'bg-amber-500 text-slate-900 font-bold' : 'bg-emerald-600 text-white font-bold'
-            }`}>
-              {isGst ? 'GST TAX INVOICE' : 'DELIVERY CHALLAN / NON-GST'}
+        <div className="bg-slate-900 text-white px-4 sm:px-5 py-3 flex flex-wrap items-center justify-between gap-2 no-print border-b border-slate-800">
+          <div className="flex items-center gap-2 flex-wrap">
+            {onBackToCreateOrder && (
+              <button
+                type="button"
+                onClick={onBackToCreateOrder}
+                className="flex items-center gap-1 px-2.5 py-1.5 bg-amber-500 hover:bg-amber-400 text-slate-950 rounded-lg text-xs font-black transition cursor-pointer shadow-xs"
+                title="वापस नया ऑर्डर बनाने पर जाएं"
+              >
+                <ArrowLeft className="w-3.5 h-3.5" />
+                <span>बैक (नया ऑर्डर)</span>
+              </button>
+            )}
+            <span
+              className={`px-2.5 py-1 text-[11px] font-bold rounded-full ${
+                isGst ? 'bg-amber-500/20 text-amber-300 border border-amber-400/40' : 'bg-emerald-600 text-white'
+              }`}
+            >
+              {isGst ? 'GST INVOICE' : 'CHALLAN'}
             </span>
-            <span className="text-xs sm:text-sm font-mono font-medium text-slate-300">
+            <span className="text-xs sm:text-sm font-mono font-semibold text-slate-200">
               #{order.invoiceNumber}
             </span>
           </div>
 
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-1.5">
+            {onAddPayment && order.status !== 'cancelled' && (
+              <button
+                type="button"
+                onClick={() => onAddPayment(order)}
+                className="flex items-center gap-1 px-2.5 py-1.5 bg-emerald-500 hover:bg-emerald-400 text-slate-950 rounded-lg text-xs font-black transition shadow-xs cursor-pointer"
+                title="इस ऑर्डर पर पेमेंट दर्ज करें"
+              >
+                <IndianRupee className="w-3.5 h-3.5" />
+                <span>पेमेंट जोड़ें</span>
+              </button>
+            )}
+
             <button
+              type="button"
               onClick={() => setShowQrControls(!showQrControls)}
-              className={`flex items-center gap-1.5 px-3 py-1.5 rounded-lg text-xs font-semibold transition ${
-                showQrControls 
-                  ? 'bg-amber-500 text-slate-950 font-bold shadow-xs' 
+              className={`flex items-center gap-1 px-2.5 py-1.5 rounded-lg text-xs font-semibold transition cursor-pointer ${
+                showQrControls
+                  ? 'bg-amber-500 text-slate-950 font-bold shadow-xs'
                   : 'bg-slate-800 hover:bg-slate-700 text-amber-300 border border-amber-500/30'
               }`}
               title="कस्टम QR कोड जोड़ें या बदलें"
             >
               <QrCode className="w-3.5 h-3.5" />
-              <span>QR कोड सेटिंग्स</span>
+              <span className="hidden sm:inline">QR</span>
             </button>
 
-            <button
-              onClick={handleShareWhatsApp}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition shadow-xs"
+            <a
+              href={buildWhatsAppHref()}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-1 px-2.5 py-1.5 bg-emerald-600 hover:bg-emerald-700 text-white rounded-lg text-xs font-semibold transition shadow-xs"
             >
               <Share2 className="w-3.5 h-3.5" />
               <span className="hidden sm:inline">WhatsApp</span>
-            </button>
+            </a>
+
             <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={isDownloadingPdf}
+              className="flex items-center gap-1 px-3 py-1.5 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white rounded-lg text-xs font-bold transition shadow-xs cursor-pointer"
+              title="बिल को PDF फॉर्मेट में डाउनलोड करें"
+            >
+              {isDownloadingPdf ? (
+                <Loader2 className="w-3.5 h-3.5 animate-spin" />
+              ) : (
+                <Download className="w-3.5 h-3.5" />
+              )}
+              <span>{isDownloadingPdf ? 'PDF बन रहा है...' : 'PDF डाउनलोड'}</span>
+            </button>
+
+            <button
+              type="button"
               onClick={handlePrint}
-              className="flex items-center gap-1.5 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-semibold transition shadow-xs"
+              className="flex items-center gap-1 px-3 py-1.5 bg-blue-600 hover:bg-blue-700 text-white rounded-lg text-xs font-bold transition shadow-xs cursor-pointer"
             >
               <Printer className="w-3.5 h-3.5" />
               <span>प्रिंट</span>
             </button>
+
             <button
+              type="button"
               onClick={onClose}
-              className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition"
+              className="p-1.5 text-slate-400 hover:text-white rounded-lg hover:bg-slate-800 transition cursor-pointer"
+              aria-label="बंद करें"
             >
               <X className="w-5 h-5" />
             </button>
           </div>
         </div>
+
+        {/* Inline Error Banner (Hidden in Print) */}
+        {actionError && (
+          <div className="bg-rose-50 border-b border-rose-200 px-4 py-2 text-xs text-rose-800 font-semibold flex items-center justify-between gap-2 no-print">
+            <span>{actionError}</span>
+            <button
+              type="button"
+              onClick={() => setActionError(null)}
+              className="text-rose-700 hover:text-rose-950 font-bold"
+            >
+              बंद करें
+            </button>
+          </div>
+        )}
 
         {/* QR Code Dynamic Customizer Toolbar (Hidden in Print) */}
         {showQrControls && (
@@ -219,7 +344,8 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                 </span>
               </div>
               <span className="text-[11px] text-amber-800 font-medium">
-                बैंक: {settings.bankName.split(' ')[0]} | UPI: <strong className="font-mono">{settings.upiId}</strong>
+                बैंक: {settings.bankName.split(' ')[0]} | UPI:{' '}
+                <strong className="font-mono">{settings.upiId}</strong>
               </span>
             </div>
 
@@ -320,10 +446,10 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
         )}
 
         {/* Printable Invoice Document */}
-        <div className="p-6 sm:p-8 text-slate-800 text-sm print-area">
+        <div ref={invoiceDocRef} className="p-6 sm:p-8 text-slate-800 text-sm bg-white print-area">
           {/* Header */}
           <div className="border-b-2 border-slate-900 pb-5">
-            <div className="flex justify-between items-start">
+            <div className="flex justify-between items-start gap-4">
               <div>
                 <div className="flex items-center gap-2">
                   <img
@@ -353,13 +479,14 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   </p>
                   {isGst && (
                     <p className="font-semibold text-slate-800">
-                      GSTIN: <span className="font-mono">{settings.gstin}</span> | FSSAI: <span className="font-mono">{settings.fssaiNumber}</span>
+                      GSTIN: <span className="font-mono">{settings.gstin}</span> | FSSAI:{' '}
+                      <span className="font-mono">{settings.fssaiNumber}</span>
                     </p>
                   )}
                 </div>
               </div>
 
-              <div className="text-right">
+              <div className="text-right shrink-0">
                 <div className="inline-block bg-slate-100 border border-slate-300 rounded-lg px-4 py-2 text-center">
                   <span className="block text-[11px] font-bold text-slate-500 uppercase tracking-wider">
                     {isGst ? 'टैक्स इनवॉइस / TAX INVOICE' : 'डिलीवरी चालान / DELIVERY CHALLAN'}
@@ -376,7 +503,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
           </div>
 
           {/* Customer / Bill To Details */}
-          <div className="grid grid-cols-2 gap-4 py-4 border-b border-slate-200 text-xs">
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-4 py-4 border-b border-slate-200 text-xs">
             <div className="bg-slate-50/80 p-3 rounded-lg border border-slate-200">
               <span className="font-bold text-slate-500 uppercase tracking-wider block text-[10px] mb-1">
                 क्रेता विवरण (Billed To):
@@ -384,7 +511,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
               <p className="font-bold text-sm text-slate-900">{order.customerFirm}</p>
               <p className="text-slate-700 font-medium">श्री {order.customerName}</p>
               <p className="text-slate-600 mt-1">{order.customerAddress}</p>
-              <p className="text-slate-700 font-mono mt-0.5">मो: +91 {order.customerPhone}</p>
+              <div className="mt-1">
+                <CustomerPhoneAction
+                  phone={order.customerPhone}
+                  customerName={order.customerName}
+                  firmName={order.customerFirm}
+                  dueAmount={order.dueAmount}
+                  companyName={settings.companyName}
+                />
+              </div>
             </div>
 
             <div className="bg-slate-50/80 p-3 rounded-lg border border-slate-200 flex flex-col justify-between">
@@ -392,8 +527,18 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                 <span className="font-bold text-slate-500 uppercase tracking-wider block text-[10px] mb-1">
                   डिस्पैच व ट्रांसपोर्ट विवरण:
                 </span>
-                <p className="text-slate-700">गाड़ी नं: <span className="font-bold font-mono text-slate-900">{order.vehicleNumber || 'RJ-14-GA-4521'}</span></p>
-                <p className="text-slate-700">ड्राइवर: <span className="font-medium text-slate-900">{order.deliveryStaffName || 'सोनू सैनी'}</span></p>
+                <p className="text-slate-700">
+                  गाड़ी नं:{' '}
+                  <span className="font-bold font-mono text-slate-900">
+                    {order.vehicleNumber || 'RJ-14-GA-4521'}
+                  </span>
+                </p>
+                <p className="text-slate-700">
+                  ड्राइवर:{' '}
+                  <span className="font-medium text-slate-900">
+                    {order.deliveryStaffName || 'सोनू सैनी'}
+                  </span>
+                </p>
               </div>
               <div className="mt-2 text-[11px]">
                 <span className="text-slate-500">स्थिति: </span>
@@ -419,11 +564,15 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
               <tbody className="divide-y divide-slate-200 text-xs">
                 {order.items.map((item, index) => (
                   <tr key={index} className="hover:bg-slate-50/50">
-                    <td className="py-2.5 px-3 text-center text-slate-500 font-mono">{index + 1}</td>
+                    <td className="py-2.5 px-3 text-center text-slate-500 font-mono">
+                      {index + 1}
+                    </td>
                     <td className="py-2.5 px-3 font-semibold text-slate-900">
                       {item.productName}
                     </td>
-                    {isGst && <td className="py-2.5 px-2 text-center text-slate-500 font-mono">1101</td>}
+                    {isGst && (
+                      <td className="py-2.5 px-2 text-center text-slate-500 font-mono">1101</td>
+                    )}
                     <td className="py-2.5 px-2 text-center font-medium bg-amber-50/50 text-amber-900">
                       {item.bagSize} KG
                     </td>
@@ -444,12 +593,10 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
 
           {/* Summary & Calculations with Customized Dynamic QR Code */}
           <div className="mt-4 pt-3 border-t border-slate-300 grid grid-cols-1 sm:grid-cols-2 gap-6">
-            
             {/* Left Bank Details & Payment QR Code Box */}
             <div className="text-xs space-y-3">
               <div className="bg-slate-50 p-3.5 rounded-xl border border-slate-200">
                 <div className="flex items-start justify-between gap-3">
-                  {/* Bank text information */}
                   <div className="space-y-1 flex-1">
                     <p className="font-bold text-slate-900 uppercase text-[10px] tracking-wider mb-1 flex items-center gap-1">
                       <span>बैंक खाता विवरण (Bank Details)</span>
@@ -508,7 +655,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                   <button
                     type="button"
                     onClick={() => setShowQrControls(!showQrControls)}
-                    className="no-print text-amber-700 hover:text-amber-800 font-bold underline"
+                    className="no-print text-amber-700 hover:text-amber-800 font-bold underline cursor-pointer"
                   >
                     {qrMode === 'custom_image' ? 'कस्टम QR सक्रिय' : 'QR बदलें'}
                   </button>
@@ -516,9 +663,7 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
               </div>
 
               {order.notes && (
-                <p className="text-slate-500 italic text-[11px]">
-                  * विशेष नोट: {order.notes}
-                </p>
+                <p className="text-slate-500 italic text-[11px]">* विशेष नोट: {order.notes}</p>
               )}
             </div>
 
@@ -558,7 +703,9 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
 
               <div className="flex justify-between py-2 border-t-2 border-slate-900 text-sm font-bold text-slate-950">
                 <span>कुल बिल राशि (Grand Total):</span>
-                <span className="font-mono text-base text-amber-700">₹{order.totalAmount.toFixed(2)}</span>
+                <span className="font-mono text-base text-amber-700">
+                  ₹{order.totalAmount.toFixed(2)}
+                </span>
               </div>
 
               <div className="flex justify-between py-1 text-emerald-700 font-medium">
@@ -566,9 +713,11 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
                 <span className="font-mono">₹{order.paidAmount.toFixed(2)}</span>
               </div>
 
-              <div className={`flex justify-between py-1 font-bold ${
-                order.dueAmount > 0 ? 'text-rose-600' : 'text-slate-500'
-              }`}>
+              <div
+                className={`flex justify-between py-1 font-bold ${
+                  order.dueAmount > 0 ? 'text-rose-600' : 'text-slate-500'
+                }`}
+              >
                 <span>शेष बकाया राशि (Balance Due):</span>
                 <span className="font-mono">₹{order.dueAmount.toFixed(2)}</span>
               </div>
@@ -583,8 +732,45 @@ export const InvoiceModal: React.FC<InvoiceModalProps> = ({
             </div>
             <div className="text-center w-48">
               <p className="font-semibold text-slate-800 mb-6">कृते, {settings.companyName}</p>
-              <p className="border-t border-slate-400 pt-1 font-medium text-slate-700">अधिकृत हस्ताक्षरकर्ता</p>
+              <p className="border-t border-slate-400 pt-1 font-medium text-slate-700">
+                अधिकृत हस्ताक्षरकर्ता
+              </p>
             </div>
+          </div>
+        </div>
+
+        {/* Sticky Bottom Quick Footer (Hidden in Print) */}
+        <div className="bg-slate-50 border-t border-slate-200 px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-2 no-print">
+          <div>
+            {onBackToCreateOrder && (
+              <button
+                type="button"
+                onClick={onBackToCreateOrder}
+                className="flex items-center gap-1.5 px-3.5 py-2 bg-slate-900 hover:bg-slate-800 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+              >
+                <ArrowLeft className="w-3.5 h-3.5 text-amber-400" />
+                <span>वापस क्रिएट ऑर्डर पर जाएं</span>
+              </button>
+            )}
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={handleDownloadPdf}
+              disabled={isDownloadingPdf}
+              className="flex items-center gap-1.5 px-3.5 py-2 bg-rose-600 hover:bg-rose-700 disabled:opacity-60 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+            >
+              <Download className="w-3.5 h-3.5" />
+              <span>PDF डाउनलोड</span>
+            </button>
+            <button
+              type="button"
+              onClick={handlePrint}
+              className="flex items-center gap-1.5 px-3.5 py-2 bg-blue-600 hover:bg-blue-700 text-white rounded-xl text-xs font-bold transition cursor-pointer"
+            >
+              <Printer className="w-3.5 h-3.5" />
+              <span>प्रिंट करें</span>
+            </button>
           </div>
         </div>
       </div>
